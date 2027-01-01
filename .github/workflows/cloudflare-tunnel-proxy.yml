@@ -147,53 +147,47 @@ jobs:
           PROXY_PORT="${PROXY_PORT:-8080}"
 
           if [ "$CF_TUNNEL_MODE" = "named" ] && [ -n "$CF_TUNNEL_TOKEN" ]; then
-            cloudflared tunnel --protocol quic run --token "${CF_TUNNEL_TOKEN}" &
+            echo "::add-mask::${CF_TUNNEL_TOKEN}"
+            cloudflared tunnel --protocol quic run --token "${CF_TUNNEL_TOKEN}" > /tmp/cloudflared.log 2>&1 &
             sleep 5
-            echo "tunnel_mode=named" >> $GITHUB_OUTPUT
-            echo "tunnel_running=true" >> $GITHUB_OUTPUT
+            echo "tunnel_mode=named" >> "$GITHUB_OUTPUT"
+            echo "tunnel_running=true" >> "$GITHUB_OUTPUT"
           else
-            echo ">>> Starting Quick Tunnel..."
-            cloudflared tunnel --protocol quic --url http://127.0.0.1:${PROXY_PORT} > /tmp/cloudflared.log 2>&1 &
-            
-            for i in $(seq 1 30); do
-              TUNNEL_URL=$(grep -oP 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1)
+            echo ">>> Starting Quick Tunnel (quic first, fallback to http2)..."
+            cloudflared tunnel --protocol quic --url "http://127.0.0.1:${PROXY_PORT}" > /tmp/cloudflared.log 2>&1 &
+            for i in $(seq 1 15); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
               if [ -n "$TUNNEL_URL" ]; then break; fi
               sleep 2
             done
 
+            if [ -z "$TUNNEL_URL" ]; then
+              echo ">>> QUIC tunnel did not become ready, falling back to http2..."
+              pkill -f cloudflared || true
+              sleep 1
+              : > /tmp/cloudflared.log
+              cloudflared tunnel --protocol http2 --url "http://127.0.0.1:${PROXY_PORT}" > /tmp/cloudflared.log 2>&1 &
+              for i in $(seq 1 15); do
+                TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
+                if [ -n "$TUNNEL_URL" ]; then break; fi
+                sleep 2
+              done
+            fi
+
             if [ -n "$TUNNEL_URL" ]; then
-              echo "Quick Tunnel: ${TUNNEL_URL}"
-              echo "tunnel_mode=quick" >> $GITHUB_OUTPUT
-              echo "tunnel_running=true" >> $GITHUB_OUTPUT
+              CF_HOST="${TUNNEL_URL#https://}"
               echo "::add-mask::${TUNNEL_URL}"
-              echo "::add-mask::$(echo ${TUNNEL_URL} | sed s|https://||)"
-              echo "tunnel_url=${TUNNEL_URL}" >> $GITHUB_OUTPUT
+              echo "::add-mask::${CF_HOST}"
+              echo "Quick Tunnel established (hostname masked in public log)."
+              echo "tunnel_mode=quick" >> "$GITHUB_OUTPUT"
+              echo "tunnel_running=true" >> "$GITHUB_OUTPUT"
+              echo "tunnel_url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
             else
-              echo "tunnel_running=false" >> $GITHUB_OUTPUT
+              echo ">>> Tunnel failed to obtain URL. Last 30 lines of cloudflared log:"
+              tail -n 30 /tmp/cloudflared.log | sed -E 's|https://[a-zA-Z0-9-]+\.trycloudflare\.com|https://[MASKED]|g' || true
+              exit 1
             fi
           fi
-
-      - name: Display Connection Info
-        env:
-          PROXY_MODE: ${{ steps.proxy.outputs.proxy_mode }}
-          VLESS_UUID: ${{ steps.proxy.outputs.vless_uuid }}
-          TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}
-          PREFERRED_IP: '104.27.0.1'
-        run: |
-          echo "=========================================================="
-          echo "  PROXY NODE READY"
-          echo "=========================================================="
-          echo "::add-mask::${VLESS_UUID}"
-          echo "::add-mask::${TUNNEL_URL}"
-          CF_HOST=$(echo "${TUNNEL_URL}" | sed 's|https://||')
-          echo "::add-mask::${CF_HOST}"
-          VLESS_LINK="vless://${VLESS_UUID}@${PREFERRED_IP}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-IP"
-          VLESS_LINK_FALLBACK="vless://${VLESS_UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-Proxy"
-          echo "::add-mask::${VLESS_LINK}"
-          echo "::add-mask::${VLESS_LINK_FALLBACK}"
-          echo "## Proxy Node Deployed" >> $GITHUB_STEP_SUMMARY
-          echo "- Mode: ${PROXY_MODE}" >> $GITHUB_STEP_SUMMARY
-          echo "- Connection links have been sent to Feishu (masked here to keep public run logs clean)." >> $GITHUB_STEP_SUMMARY
 
       - name: Send to Feishu
         if: steps.tunnel.outputs.tunnel_running == 'true'
