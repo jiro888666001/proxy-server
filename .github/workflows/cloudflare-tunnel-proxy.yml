@@ -7,7 +7,7 @@ on:
         type: string
         description: 'Keep-alive duration in hours (use 0 for quick connectivity test)'
         required: false
-        default: '1'
+        default: '2'
       proxy_mode:
         type: string
         description: 'Proxy mode: ss (Shadowsocks) / vless (Xray VLESS+WS)'
@@ -23,6 +23,9 @@ on:
         description: 'Enable SSH password login (optional, default off)'
         required: false
         default: false
+
+permissions:
+  contents: write
 
 jobs:
   proxy-node:
@@ -189,64 +192,54 @@ jobs:
             fi
           fi
 
-      - name: Send to Feishu
-        if: steps.tunnel.outputs.tunnel_running == 'true'
+      - name: Publish connection links to private draft release
+        id: publish
         env:
-          FS_TOKEN: ${{ secrets.FS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PROXY_MODE: ${{ steps.proxy.outputs.proxy_mode }}
           VLESS_UUID: ${{ steps.proxy.outputs.vless_uuid }}
           TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}
           PREFERRED_IP: '104.27.0.1'
         run: |
-          if [ -z "$FS_TOKEN" ]; then
-            echo "FS_TOKEN not configured"
-            exit 0
-          fi
+          CF_HOST="${TUNNEL_URL#https://}"
+          VLESS_LINK="vless://${VLESS_UUID}@${PREFERRED_IP}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-IP"
+          VLESS_LINK_FALLBACK="vless://${VLESS_UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-Proxy"
+          echo "::add-mask::${VLESS_UUID}"
+          echo "::add-mask::${CF_HOST}"
+          echo "::add-mask::${VLESS_LINK}"
+          echo "::add-mask::${VLESS_LINK_FALLBACK}"
 
-          if [ "$PROXY_MODE" = "vless" ]; then
-            CF_HOST=$(echo "${TUNNEL_URL}" | sed 's|https://||')
-            VLESS_LINK="vless://${VLESS_UUID}@${PREFERRED_IP}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-IP"
-            VLESS_FALLBACK="vless://${VLESS_UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-Proxy"
-          fi
+          {
+            echo "mode: ${PROXY_MODE}"
+            if [ "$PROXY_MODE" = "vless" ]; then
+              echo "vless_preferred: ${VLESS_LINK}"
+              echo "vless_fallback: ${VLESS_LINK_FALLBACK}"
+              echo "uuid: ${VLESS_UUID}"
+              echo "tunnel_host: ${CF_HOST}"
+              echo "preferred_ip: ${PREFERRED_IP}"
+            else
+              echo "ss_server: ${TUNNEL_URL}"
+            fi
+          } > /tmp/result.txt
 
-          webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/${FS_TOKEN}"
+          python3 -c 'import json; d=open("/tmp/result.txt").read(); print(json.dumps({"tag_name":"vpn-latest-result","name":"VPN Result (internal)","draft":True,"prerelease":True,"body":d}))' > /tmp/rel.json
 
-          send_msg() {
-            local text="$1"
-            local max_retries=3
-            local wait_time=1
-            local i response
-            for i in $(seq 1 $max_retries); do
-              response=$(curl -s -H "Content-Type: application/json" -X POST \
-                -d "$(printf '{"msg_type":"text","content":{"text":"%s"}}' "$text")" \
-                "$webhook_url")
-              if echo "$response" | grep -q '"code":11232'; then
-                echo "Rate limited, retrying in ${wait_time}s... (attempt $i)"
-                sleep $wait_time
-                wait_time=$((wait_time * 2))
-              else
-                echo "Response: $response"
-                break
-              fi
-            done
-          }
-
-          if [ "$PROXY_MODE" = "vless" ]; then
-            send_msg "github 主用（优选IP）\n\n${VLESS_LINK}"
-            sleep 2
-            send_msg "github 备用（域名直连）\n\n${VLESS_FALLBACK}"
+          REL_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq '[.[] | select(.tag_name=="vpn-latest-result")][0].id // empty')
+          if [ -n "$REL_ID" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/releases/$REL_ID" --input /tmp/rel.json >/dev/null
           else
-            send_msg "github\n\nSS Server: ${TUNNEL_URL}"
+            gh api -X POST "repos/${{ github.repository }}/releases" --input /tmp/rel.json >/dev/null
           fi
-          echo "Sent to Feishu"
+          echo "Result published to draft release (not visible to anonymous users)."
 
       - name: Keep Alive
         env:
-          DURATION: ${{ github.event.inputs.duration || '1' }}
+          DURATION: ${{ github.event.inputs.duration || '2' }}
         run: |
           echo "Keeping alive for ${DURATION} hours..."
-          END_TIME=$(($(date +%s) + ${DURATION} * 3600))
-          while [ $(date +%s) -lt $END_TIME ]; do
-            sleep 300
-            echo "[$(date)] Health check OK"
+          END_TIME=$(python3 -c "import time; print(int(time.time() + float('${DURATION}') * 3600))")
+          while [ "$(date +%s)" -lt "$END_TIME" ]; do
+            sleep 60
+            echo "[$(date -u +%H:%M:%S)] Node still running"
           done
+          echo "Duration elapsed, runner will shut down now."
