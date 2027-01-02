@@ -5,24 +5,13 @@ on:
     inputs:
       duration:
         type: string
-        description: 'Keep-alive duration in hours (use 0 for quick connectivity test)'
+        description: 'Hours to keep alive (0 = quick connectivity test)'
         required: false
         default: '2'
-      proxy_mode:
-        type: string
-        description: 'Proxy mode: ss (Shadowsocks) / vless (Xray VLESS+WS)'
-        required: false
-        default: 'vless'
-      cf_tunnel_mode:
-        type: string
-        description: 'Tunnel mode: quick (no account needed) / named (needs CF token)'
-        required: false
-        default: 'quick'
-      enable_ssh:
-        type: boolean
-        description: 'Enable SSH password login (optional, default off)'
-        required: false
-        default: false
+
+concurrency:
+  group: proxy-node-${{ github.ref_name }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -33,72 +22,57 @@ jobs:
     timeout-minutes: 330
 
     steps:
-      - name: System Information
-        run: |
-          echo "=== System Info ==="
-          uname -a
-          cat /etc/os-release
-          df -h
-          free -h
-          nproc
-          echo ""
-          echo "Public IP: $(curl -s --max-time 5 ifconfig.me || curl -s --max-time 5 icanhazip.com)"
-
-      - name: Configure SSH Access (optional)
-        if: github.event.inputs.enable_ssh == 'true'
-        env:
-          GH_SSH_ROOT_PASS: ${{ secrets.GH_SSH_ROOT_PASS }}
-          GH_SSH_USER_PASS: ${{ secrets.GH_SSH_USER_PASS }}
-        run: |
-          ROOT_PASS="${GH_SSH_ROOT_PASS:-$(openssl rand -base64 24)}"
-          USER_PASS="${GH_SSH_USER_PASS:-$(openssl rand -base64 24)}"
-          echo "::add-mask::${ROOT_PASS}"
-          echo "::add-mask::${USER_PASS}"
-          sudo useradd -m -s /bin/bash jiro 2>/dev/null || true
-          echo "jiro:${USER_PASS}" | sudo chpasswd
-          sudo sh -c 'echo "jiro ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers'
-          sudo sed -i 's/^#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
-          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
-          sudo systemctl restart ssh
-          echo "root:${ROOT_PASS}" | sudo chpasswd
-          echo "SSH enabled with random/managed passwords (not logged in plain text)"
-
-      - name: Install cloudflared
+      - name: Install cloudflared and Xray
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
           echo ">>> Downloading cloudflared via GitHub API..."
-          gh release download --repo cloudflare/cloudflared --pattern 'cloudflared-linux-amd64.deb' --dir /tmp
+          for i in 1 2 3; do
+            if gh release download --repo cloudflare/cloudflared --pattern 'cloudflared-linux-amd64.deb' --dir /tmp --clobber; then
+              break
+            fi
+            [ "$i" = "3" ] && { echo "cloudflared download failed after 3 attempts"; exit 1; }
+            echo "attempt $i failed, retrying in 3s..."; sleep 3
+          done
           sudo dpkg -i /tmp/cloudflared-linux-amd64.deb
           cloudflared version
 
-      - name: Deploy Proxy Service
+          echo ">>> Downloading Xray-core (gh API first, direct URL fallback)..."
+          XRAY_ZIP=/tmp/Xray-linux-64.zip
+          ok=""
+          for i in 1 2 3; do
+            if gh release download --repo XTLS/Xray-core --pattern 'Xray-linux-64.zip' --dir /tmp --clobber \
+               || wget -q --timeout=20 "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -O "$XRAY_ZIP"; then
+              if [ -s "$XRAY_ZIP" ] && unzip -tq "$XRAY_ZIP" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+            fi
+            echo "Xray download attempt $i failed, retrying..."; sleep 3
+          done
+          [ "$ok" = "1" ] || { echo "Xray download failed after 3 attempts"; exit 1; }
+
+          sudo rm -rf /opt/xray
+          sudo mkdir -p /opt/xray
+          sudo unzip -oq "$XRAY_ZIP" -d /opt/xray
+          sudo chmod +x /opt/xray/xray
+          /opt/xray/xray version | head -1
+
+      - name: Deploy Proxy Service (VLESS + WebSocket)
         id: proxy
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PROXY_MODE: ${{ github.event.inputs.proxy_mode || 'vless' }}
-          SS_PASSWORD: ${{ secrets.SS_PASSWORD || '123456' }}
-          VLESS_UUID: ${{ secrets.VLESS_UUID }}
         run: |
-          if [ -z "$VLESS_UUID" ]; then
-            VLESS_UUID=$(cat /proc/sys/kernel/random/uuid)
-          fi
+          set -euo pipefail
+          VLESS_UUID=$(cat /proc/sys/kernel/random/uuid)
+          WS_PATH="/api/v1/ws"
+
           echo "::add-mask::${VLESS_UUID}"
-          echo "vless_uuid=${VLESS_UUID}" >> $GITHUB_OUTPUT
-          echo "proxy_mode=${PROXY_MODE}" >> $GITHUB_OUTPUT
+          echo "vless_uuid=${VLESS_UUID}" >> "$GITHUB_OUTPUT"
+          echo "ws_path=${WS_PATH}" >> "$GITHUB_OUTPUT"
+          echo "proxy_port=8080" >> "$GITHUB_OUTPUT"
 
-          if [ "$PROXY_MODE" = "vless" ]; then
-            echo ">>> Deploying Xray VLESS + WebSocket..."
-            echo ">>> Downloading Xray-core..."
-            wget -q "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -O /tmp/xray.zip || {
-              echo "wget failed, trying gh release download..."
-              gh release download --repo XTLS/Xray-core --pattern 'Xray-linux-64.zip' --dir /tmp
-            }
-            sudo mkdir -p /opt/xray
-            sudo unzip -o /tmp/xray.zip -d /opt/xray
-            sudo chmod +x /opt/xray/xray
-
-            cat > /tmp/xray-config.json << XEOF
+          cat > /tmp/xray-config.json << XEOF
           {
             "log": { "loglevel": "warning" },
             "inbounds": [{
@@ -111,135 +85,177 @@ jobs:
               },
               "streamSettings": {
                 "network": "ws",
-                "wsSettings": { "path": "/ws" }
+                "wsSettings": {
+                  "path": "${WS_PATH}"
+                }
               }
             }],
             "outbounds": [{
               "protocol": "freedom",
-              "settings": { "domainStrategy": "UseIPv4" }
+              "sockopt": { "domainStrategy": "UseIPv4" }
             }]
           }
           XEOF
-            sudo cp /tmp/xray-config.json /opt/xray/config.json
-            sudo /opt/xray/xray run -config /opt/xray/config.json &
-            sleep 2
-            echo "proxy_running=true" >> $GITHUB_OUTPUT
-            echo "proxy_port=8080" >> $GITHUB_OUTPUT
-          else
-            echo ">>> Deploying Shadowsocks..."
-            docker run -d \
-              --name shadowsocks \
-              --restart unless-stopped \
-              -p 127.0.0.1:8080:8080/tcp \
-              ghcr.io/shadowsocks/ssserver-rust:latest \
-              ssserver -s "0.0.0.0:8080" \
-              -m "aes-256-gcm" \
-              -k "${SS_PASSWORD}"
-            sleep 3
-            echo "proxy_running=true" >> $GITHUB_OUTPUT
-            echo "proxy_port=8080" >> $GITHUB_OUTPUT
-          fi
+          /opt/xray/xray run -test -config /tmp/xray-config.json
+          sudo cp /tmp/xray-config.json /opt/xray/config.json
 
-      - name: Start Cloudflare Tunnel
+          nohup sudo /opt/xray/xray run -config /opt/xray/config.json > /tmp/xray.log 2>&1 < /dev/null &
+
+          for i in $(seq 1 15); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:8080${WS_PATH}" || true)
+            if [ "$CODE" = "400" ] && pgrep -x xray > /dev/null; then
+              echo "Xray is ready (HTTP 400 on ${WS_PATH})."
+              exit 0
+            fi
+            echo "Waiting for Xray... ($i, HTTP ${CODE:-000})"
+            sleep 1
+          done
+          echo "Xray failed to start. Log:"
+          cat /tmp/xray.log || true
+          exit 1
+
+      - name: Start Cloudflare Quick Tunnel
         id: tunnel
         env:
-          CF_TUNNEL_MODE: ${{ github.event.inputs.cf_tunnel_mode || 'quick' }}
-          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           PROXY_PORT: ${{ steps.proxy.outputs.proxy_port }}
+          WS_PATH: ${{ steps.proxy.outputs.ws_path }}
         run: |
+          set -euo pipefail
           PROXY_PORT="${PROXY_PORT:-8080}"
+          WS_PATH="${WS_PATH:-/api/v1/ws}"
 
-          if [ "$CF_TUNNEL_MODE" = "named" ] && [ -n "$CF_TUNNEL_TOKEN" ]; then
-            echo "::add-mask::${CF_TUNNEL_TOKEN}"
-            cloudflared tunnel --protocol quic run --token "${CF_TUNNEL_TOKEN}" > /tmp/cloudflared.log 2>&1 &
-            sleep 5
-            echo "tunnel_mode=named" >> "$GITHUB_OUTPUT"
-            echo "tunnel_running=true" >> "$GITHUB_OUTPUT"
-          else
-            echo ">>> Starting Quick Tunnel (quic first, fallback to http2)..."
-            cloudflared tunnel --protocol quic --url "http://127.0.0.1:${PROXY_PORT}" > /tmp/cloudflared.log 2>&1 &
-            for i in $(seq 1 15); do
-              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
-              if [ -n "$TUNNEL_URL" ]; then break; fi
+          try_tunnel() {
+            local proto="$1"
+            local url="" code=""
+            echo ">>> Starting Quick Tunnel (--protocol ${proto})..."
+            pkill -x cloudflared 2>/dev/null || true
+            sleep 1
+            : > /tmp/cloudflared.log
+            nohup cloudflared tunnel --protocol "$proto" --url "http://127.0.0.1:${PROXY_PORT}" > /tmp/cloudflared.log 2>&1 < /dev/null &
+
+            for i in $(seq 1 25); do
+              url=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
+              if [ -n "$url" ]; then
+                code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "${url}${WS_PATH}" || true)
+                if [ "$code" = "400" ]; then
+                  TUNNEL_URL="$url"
+                  return 0
+                fi
+                echo "Tunnel URL allocated, waiting for edge route (HTTP ${code:-000}, attempt $i)..."
+              fi
               sleep 2
             done
+            return 1
+          }
 
-            if [ -z "$TUNNEL_URL" ]; then
-              echo ">>> QUIC tunnel did not become ready, falling back to http2..."
-              pkill -f cloudflared || true
-              sleep 1
-              : > /tmp/cloudflared.log
-              cloudflared tunnel --protocol http2 --url "http://127.0.0.1:${PROXY_PORT}" > /tmp/cloudflared.log 2>&1 &
-              for i in $(seq 1 15); do
-                TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -1 || true)
-                if [ -n "$TUNNEL_URL" ]; then break; fi
-                sleep 2
-              done
-            fi
-
-            if [ -n "$TUNNEL_URL" ]; then
-              CF_HOST="${TUNNEL_URL#https://}"
-              echo "::add-mask::${TUNNEL_URL}"
-              echo "::add-mask::${CF_HOST}"
-              echo "Quick Tunnel established (hostname masked in public log)."
-              echo "tunnel_mode=quick" >> "$GITHUB_OUTPUT"
-              echo "tunnel_running=true" >> "$GITHUB_OUTPUT"
-              echo "tunnel_url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
-            else
-              echo ">>> Tunnel failed to obtain URL. Last 30 lines of cloudflared log:"
-              tail -n 30 /tmp/cloudflared.log | sed -E 's|https://[a-zA-Z0-9-]+\.trycloudflare\.com|https://[MASKED]|g' || true
-              exit 1
-            fi
+          TUNNEL_URL=""
+          try_tunnel quic || true
+          if [ -z "$TUNNEL_URL" ]; then
+            echo ">>> QUIC tunnel not verified, falling back to http2..."
+            try_tunnel http2 || true
           fi
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo ">>> Tunnel failed. Last 30 log lines (masked):"
+            tail -n 30 /tmp/cloudflared.log | sed -E 's|https://[a-zA-Z0-9-]+\.trycloudflare\.com|https://[MASKED]|g' || true
+            exit 1
+          fi
+
+          CF_HOST="${TUNNEL_URL#https://}"
+          echo "::add-mask::${TUNNEL_URL}"
+          echo "::add-mask::${CF_HOST}"
+          echo "Quick Tunnel established and verified (HTTP 400 through Cloudflare on ${WS_PATH})."
+          echo "tunnel_url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
+          echo "tunnel_running=true" >> "$GITHUB_OUTPUT"
 
       - name: Publish connection links to private draft release
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          PROXY_MODE: ${{ steps.proxy.outputs.proxy_mode }}
           VLESS_UUID: ${{ steps.proxy.outputs.vless_uuid }}
           TUNNEL_URL: ${{ steps.tunnel.outputs.tunnel_url }}
+          WS_PATH: ${{ steps.proxy.outputs.ws_path }}
           PREFERRED_IP: '104.27.0.1'
+          DURATION_INPUT: ${{ github.event.inputs.duration || '2' }}
         run: |
+          set -euo pipefail
           CF_HOST="${TUNNEL_URL#https://}"
-          VLESS_LINK="vless://${VLESS_UUID}@${PREFERRED_IP}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-IP"
-          VLESS_LINK_FALLBACK="vless://${VLESS_UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=%2Fws#GH-CF-Proxy"
-          echo "::add-mask::${VLESS_UUID}"
-          echo "::add-mask::${CF_HOST}"
+          WS_PATH_ENC="${WS_PATH//\//%2F}"
+          EXPIRES_AT=$(python3 -c "import time,sys; d=float(sys.argv[1] or 2); print(time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(time.time() + d*3600)) if d>0 else 'test run (ends in <1 min)')" "$DURATION_INPUT")
+
+          VLESS_LINK="vless://${VLESS_UUID}@${PREFERRED_IP}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=${WS_PATH_ENC}#GH-CF-Preferred"
+          VLESS_LINK_FALLBACK="vless://${VLESS_UUID}@${CF_HOST}:443?encryption=none&security=tls&sni=${CF_HOST}&type=ws&host=${CF_HOST}&path=${WS_PATH_ENC}#GH-CF-Domain"
+
           echo "::add-mask::${VLESS_LINK}"
           echo "::add-mask::${VLESS_LINK_FALLBACK}"
+          echo "expires_at=${EXPIRES_AT}" >> "$GITHUB_OUTPUT"
 
           {
-            echo "mode: ${PROXY_MODE}"
-            if [ "$PROXY_MODE" = "vless" ]; then
-              echo "vless_preferred: ${VLESS_LINK}"
-              echo "vless_fallback: ${VLESS_LINK_FALLBACK}"
-              echo "uuid: ${VLESS_UUID}"
-              echo "tunnel_host: ${CF_HOST}"
-              echo "preferred_ip: ${PREFERRED_IP}"
-            else
-              echo "ss_server: ${TUNNEL_URL}"
-            fi
+            echo "mode: vless"
+            echo "vless_preferred: ${VLESS_LINK}"
+            echo "vless_fallback: ${VLESS_LINK_FALLBACK}"
+            echo "uuid: ${VLESS_UUID}"
+            echo "tunnel_host: ${CF_HOST}"
+            echo "preferred_ip: ${PREFERRED_IP}"
+            echo "path: ${WS_PATH}"
+            echo "expires_at: ${EXPIRES_AT}"
           } > /tmp/result.txt
 
-          python3 -c 'import json; d=open("/tmp/result.txt").read(); print(json.dumps({"tag_name":"vpn-latest-result","name":"VPN Result (internal)","draft":True,"prerelease":True,"body":d}))' > /tmp/rel.json
-
-          REL_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq '[.[] | select(.tag_name=="vpn-latest-result")][0].id // empty')
+          TAG_NAME="vpn-latest-result"
+          if [ "${{ github.ref_name }}" != "main" ] || [ "$DURATION_INPUT" = "0" ]; then
+            TAG_NAME="vpn-test-result"
+          fi
+          REL_ID=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq "[.[] | select(.tag_name==\"$TAG_NAME\")][0].id // empty")
+          python3 -c 'import json,sys; d=open("/tmp/result.txt").read(); print(json.dumps({"tag_name":sys.argv[1],"name":"VPN Result (internal)","draft":True,"prerelease":True,"body":d}))' "$TAG_NAME" > /tmp/rel.json
           if [ -n "$REL_ID" ]; then
             gh api -X PATCH "repos/${{ github.repository }}/releases/$REL_ID" --input /tmp/rel.json >/dev/null
           else
             gh api -X POST "repos/${{ github.repository }}/releases" --input /tmp/rel.json >/dev/null
           fi
-          echo "Result published to draft release (not visible to anonymous users)."
+          echo "Result published to draft release ${TAG_NAME} (expires: ${EXPIRES_AT})."
 
-      - name: Keep Alive
+      - name: Keep Alive with health check
         env:
           DURATION: ${{ github.event.inputs.duration || '2' }}
+          WS_PATH: ${{ steps.proxy.outputs.ws_path }}
+          CF_HOST: ${{ steps.tunnel.outputs.tunnel_url }}
         run: |
-          echo "Keeping alive for ${DURATION} hours..."
-          END_TIME=$(python3 -c "import time; print(int(time.time() + float('${DURATION}') * 3600))")
+          set -u
+          DURATION="${DURATION:-2}"
+          WS_PATH="${WS_PATH:-/api/v1/ws}"
+          CF_HOST="${CF_HOST#https://}"
+          CF_HOST="${CF_HOST%%/*}"
+
+          END_TIME=$(python3 -c "import time,sys; print(int(time.time() + max(0.0, float(sys.argv[1])) * 3600))" "$DURATION")
+          MAX_END=$(( $(date +%s) + 320 * 60 ))
+          if [ "$END_TIME" -gt "$MAX_END" ]; then
+            END_TIME="$MAX_END"
+            echo "Requested duration exceeds job limit; capping to finish before timeout-minutes."
+          fi
+          echo "Keeping alive for ${DURATION}h (until $(date -u -d "@$END_TIME" +%H:%M:%SZ))..."
+
           while [ "$(date +%s)" -lt "$END_TIME" ]; do
+            LOCAL_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8080${WS_PATH}" || true)
+            if [ "$LOCAL_CODE" != "400" ] || ! pgrep -x xray > /dev/null; then
+              echo "[$(date -u +%H:%M:%S)] Xray unhealthy (HTTP ${LOCAL_CODE:-000}), restarting..."
+              sudo pkill -x xray 2>/dev/null || true
+              sleep 1
+              nohup sudo /opt/xray/xray run -config /opt/xray/config.json >> /tmp/xray.log 2>&1 < /dev/null &
+              sleep 3
+              CODE2=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8080${WS_PATH}" || true)
+              if [ "$CODE2" != "400" ]; then
+                echo "Xray failed to recover; exiting job."
+                exit 1
+              fi
+            fi
+
+            if ! pgrep -x cloudflared > /dev/null; then
+              echo "[$(date -u +%H:%M:%S)] cloudflared exited; quick tunnel domain cannot be recovered. Failing fast."
+              exit 1
+            fi
+
+            EDGE_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://${CF_HOST}${WS_PATH}" || true)
+            echo "[$(date -u +%H:%M:%S)] Node alive (local=${LOCAL_CODE:-000}, edge=${EDGE_CODE:-000})"
             sleep 60
-            echo "[$(date -u +%H:%M:%S)] Node still running"
           done
           echo "Duration elapsed, runner will shut down now."
